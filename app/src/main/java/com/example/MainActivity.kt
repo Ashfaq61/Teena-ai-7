@@ -152,6 +152,8 @@ fun TeenaRootScaffold(
     val emergencyStopped by viewModel.isEmergencyStopped.collectAsStateWithLifecycle()
     val hasActiveWork by viewModel.hasActiveWork.collectAsStateWithLifecycle()
     val pendingNavRoute by viewModel.pendingNavRoute.collectAsStateWithLifecycle()
+    val devStudioShell by viewModel.devStudioShell.collectAsStateWithLifecycle()
+    val isDevStudioProjectFullscreen = currentRoute == "dev_studio" && devStudioShell.inProject
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(banner) {
@@ -277,8 +279,17 @@ fun TeenaRootScaffold(
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                androidx.compose.foundation.layout.Box(
+                    modifier = Modifier.padding(
+                        bottom = if (isDevStudioProjectFullscreen) 84.dp else 0.dp
+                    )
+                ) {
+                    SnackbarHost(snackbarHostState)
+                }
+            },
             topBar = {
+                if (!isDevStudioProjectFullscreen) {
                 Column {
                     TopAppBar(
                         title = { Text(routeTitle, style = MaterialTheme.typography.titleLarge) },
@@ -381,9 +392,10 @@ fun TeenaRootScaffold(
                         }
                     }
                 }
+                }
             },
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !isDevStudioProjectFullscreen) {
                     NavigationBar {
                         topDestinations.forEach { item ->
                             NavigationBarItem(
@@ -403,7 +415,7 @@ fun TeenaRootScaffold(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (useRail) {
+                if (useRail && !isDevStudioProjectFullscreen) {
                     NavigationRail {
                         topDestinations.forEach { item ->
                             NavigationRailItem(

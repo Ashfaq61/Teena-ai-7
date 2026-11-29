@@ -277,8 +277,14 @@ class TeenaViewModel(application: Application) : AndroidViewModel(application) {
     val liveKitMediaState: StateFlow<LiveKitMediaState> = container.liveKitRoomController.state
     val firebaseAuthState: StateFlow<FirebaseRoomAuthState> = container.firebaseBridge.state
 
-    // Phase 11: Dev Studio Engine (Linux inside Teena, Sandbox Editor, Terminal & AI Co-Pilot)
+    // Phase 11 & AI Studio Layout: Dev Studio Engine + Workspace Shell + APK Build
     val devStudioState: StateFlow<DevStudioEngineState> = container.devStudioEngine.state
+    val devWorkspaceCoordinator = DevStudioWorkspaceCoordinator(
+        container = container,
+        scope = viewModelScope,
+        onBanner = { _statusBanner.value = it }
+    )
+    val devStudioShell: StateFlow<DevStudioShellState> = devWorkspaceCoordinator.uiState
     val devApkCoordinator = DevStudioApkCoordinator(
         appContext = getApplication(),
         container = container,
@@ -3183,8 +3189,7 @@ class TeenaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveDevStudioFile(relativePath: String, content: String) {
-        container.devStudioEngine.saveSandboxFile(relativePath, content)
-            .onSuccess { _statusBanner.value = "Saved ${it.relativePath} (${it.sizeBytes} bytes)" }
+        devWorkspaceCoordinator.saveFileWithVersion(relativePath, content)
             .onFailure { _statusBanner.value = it.localizedMessage ?: "Failed to save file" }
     }
 
@@ -3218,9 +3223,18 @@ class TeenaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun generateDevStudioCodeWithRouter(prompt: String, targetFileName: String) {
         val cleanPrompt = prompt.trim()
-        if (cleanPrompt.isEmpty()) return
-        _devStudioLastPrompt.value = cleanPrompt
-        _devStudioLastTargetFile.value = targetFileName.trim().ifBlank { "app.py" }
+        val shell = devStudioShell.value
+        val hasAttachment = shell.attachedBitmap != null || shell.attachedFileSnippet.isNotBlank()
+        if (cleanPrompt.isEmpty() && !hasAttachment) return
+        val effectivePrompt = cleanPrompt.ifBlank {
+            "Analyze the attached ${shell.attachedImageLabel.ifBlank { shell.attachedFileName.ifBlank { "reference" } }} and build/implement it cleanly."
+        }
+        val activeProject = shell.activeProject
+        val resolvedTarget = targetFileName.trim()
+            .ifBlank { activeProject.entryFile }
+            .ifBlank { "app.py" }
+        _devStudioLastPrompt.value = effectivePrompt
+        _devStudioLastTargetFile.value = resolvedTarget
 
         if (isEmergencyStopped.value) {
             _devStudioAiReply.value = ""
@@ -3233,34 +3247,66 @@ class TeenaViewModel(application: Application) : AndroidViewModel(application) {
             _isDevStudioAiBusy.value = true
             _devStudioAiError.value = null
             _devStudioAiReply.value = ""
+            devWorkspaceCoordinator.updateBuildPipelineProgress(
+                stage = DevStudioBuildStage.PLANNING,
+                bullets = emptyList(),
+                charCount = 0
+            )
+
+            val attachedBmp = shell.attachedBitmap
+            val attachedImgLabel = shell.attachedImageLabel
+            val attachedFName = shell.attachedFileName
+            val attachedFSnippet = shell.attachedFileSnippet
+            if (hasAttachment) {
+                devWorkspaceCoordinator.clearAttachment()
+            }
 
             val activeSettings = settings.value
             val targetModel = GeminiRepository.normalizeModelId(activeSettings.geminiTextModel)
             val strategy = RoutingCostStrategy.fromString(activeSettings.routingCostStrategy)
-            val currentFile = container.devStudioEngine.state.value.selectedFilePath.ifBlank {
-                targetFileName.trim().ifBlank { "app.py" }
+            val engineSnapshot = container.devStudioEngine.state.value
+            val currentFile = engineSnapshot.selectedFilePath.ifBlank { resolvedTarget }
+            val currentContent = engineSnapshot.selectedFileContent
+            val workspaceFilePaths = engineSnapshot.workspaceFiles
+                .filter { !it.isDirectory }
+                .map { it.relativePath }
+
+            val recentHistory = devWorkspaceCoordinator.uiState.value.activeConversation
+            val devPrompt = com.example.system.DevStudioBuilderEngine.buildContextualPrompt(
+                userPrompt = effectivePrompt,
+                project = activeProject,
+                activeFile = currentFile,
+                currentFileContent = currentContent,
+                recentHistory = recentHistory,
+                attachedImageLabel = attachedImgLabel,
+                attachedFileName = attachedFName,
+                attachedFileSnippet = attachedFSnippet
+            )
+            val systemInstruction = com.example.system.DevStudioBuilderEngine.buildSystemInstruction(
+                project = activeProject,
+                activeFile = currentFile,
+                workspaceFiles = workspaceFilePaths,
+                customSystemPrompt = shell.playgroundSystemPrompt
+            )
+
+            val turnSummary = buildString {
+                append(effectivePrompt)
+                if (attachedImgLabel.isNotBlank()) append(" [$attachedImgLabel]")
+                if (attachedFName.isNotBlank()) append(" [$attachedFName]")
             }
-            val currentContent = container.devStudioEngine.state.value.selectedFileContent
-            val devPrompt = buildString {
-                append(cleanPrompt)
-                if (currentContent.isNotBlank()) {
-                    appendLine()
-                    appendLine()
-                    appendLine("Active Dev Studio file `$currentFile` context (truncated):")
-                    appendLine("```")
-                    appendLine(currentContent.take(2000))
-                    appendLine("```")
-                }
-            }
-            val systemInstruction = """
-                You are Teena Dev Studio Co-Pilot powered strictly by the shared Gemini engine.
-                Target sandbox file: $currentFile.
-                Answer questions clearly and concisely. When code is requested, return clean runnable code inside a single fenced code block.
-            """.trimIndent()
+            devWorkspaceCoordinator.appendConversationTurn(
+                projectId = activeProject.id,
+                turn = com.example.system.DevStudioConversationTurn(
+                    id = "u_${System.currentTimeMillis()}",
+                    role = "user",
+                    text = turnSummary
+                )
+            )
 
             _devStudioRouterDecision.value = container.promptRouter.route(
                 prompt = devPrompt,
                 strategy = strategy,
+                hasImageAttachment = attachedBmp != null,
                 slotModels = mapOf(RoutedProvider.GEMINI to targetModel)
             ).copy(
                 selectedProvider = RoutedProvider.GEMINI,
@@ -3270,30 +3316,111 @@ class TeenaViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // Strictly use the shared GeminiRepository (same client & Keystore API key as Chat);
                 // NEVER fall back silently to Wikipedia or offline retrieval.
+                val requestedTemp = if (activeProject.type == DevStudioProjectType.PLAYGROUND) {
+                    shell.playgroundTemperature
+                } else {
+                    null
+                }
                 val res = container.geminiRepository.askDirectText(
                     userPrompt = devPrompt,
                     systemInstruction = systemInstruction,
                     preferredModel = targetModel,
-                    onDelta = { acc -> _devStudioAiReply.value = acc }
+                    attachedImage = attachedBmp,
+                    temperature = requestedTemp,
+                    onDelta = { acc ->
+                        _devStudioAiReply.value = acc
+                        val liveBullets = com.example.system.DevStudioBuilderEngine.extractPlanBullets(acc)
+                        val stage = if (acc.contains("```")) {
+                            DevStudioBuildStage.GENERATING
+                        } else {
+                            DevStudioBuildStage.PLANNING
+                        }
+                        devWorkspaceCoordinator.updateBuildPipelineProgress(
+                            stage = stage,
+                            bullets = liveBullets,
+                            charCount = acc.length
+                        )
+                    }
                 )
                 res.onSuccess { out ->
                     _devStudioAiReply.value = out.text
                     _devStudioAiError.value = null
-                    _statusBanner.value = "Dev Studio Gemini (${out.modelUsed}) completed in ${out.latencyMs}ms"
+                    val planBullets = com.example.system.DevStudioBuilderEngine.extractPlanBullets(out.text)
+                    val shouldAutoApply = activeProject.type != DevStudioProjectType.PLAYGROUND
+                    if (shouldAutoApply) {
+                        devWorkspaceCoordinator.updateBuildPipelineProgress(
+                            stage = DevStudioBuildStage.APPLYING,
+                            bullets = planBullets,
+                            charCount = out.text.length
+                        )
+                    }
+                    val (version, summaryText) = devWorkspaceCoordinator.applyAiChangesWithVersion(
+                        project = activeProject,
+                        promptSummary = effectivePrompt,
+                        modelUsed = out.modelUsed,
+                        rawReply = out.text,
+                        fallbackTargetFile = currentFile,
+                        autoApply = shouldAutoApply
+                    )
+                    devWorkspaceCoordinator.updateBuildPipelineProgress(
+                        stage = DevStudioBuildStage.READY,
+                        bullets = planBullets,
+                        charCount = out.text.length
+                    )
+                    devWorkspaceCoordinator.appendConversationTurn(
+                        projectId = activeProject.id,
+                        turn = com.example.system.DevStudioConversationTurn(
+                            id = "a_${System.currentTimeMillis()}",
+                            role = "assistant",
+                            text = summaryText,
+                            modelUsed = out.modelUsed,
+                            changedFiles = version?.changedFiles.orEmpty(),
+                            planBullets = planBullets,
+                            versionNumber = version?.versionNumber
+                        )
+                    )
+                    _statusBanner.value = if (version != null) {
+                        "v${version.versionNumber} saved (${out.modelUsed}, ${out.latencyMs}ms)"
+                    } else {
+                        "Dev Studio Gemini (${out.modelUsed}) completed in ${out.latencyMs}ms"
+                    }
                 }.onFailure { err ->
-                    _devStudioAiReply.value = ""
-                    _devStudioAiError.value = SecurityAuditor.redactSecrets(
+                    val errMsg = SecurityAuditor.redactSecrets(
                         err.message ?: "Gemini is not available — Gemini call fail ho gayi."
+                    )
+                    _devStudioAiReply.value = ""
+                    _devStudioAiError.value = errMsg
+                    devWorkspaceCoordinator.resetBuildPipeline()
+                    devWorkspaceCoordinator.appendConversationTurn(
+                        projectId = activeProject.id,
+                        turn = com.example.system.DevStudioConversationTurn(
+                            id = "e_${System.currentTimeMillis()}",
+                            role = "assistant",
+                            text = errMsg,
+                            isError = true
+                        )
                     )
                 }
             } catch (e: CancellationException) {
                 _isDevStudioAiBusy.value = false
+                devWorkspaceCoordinator.resetBuildPipeline()
                 throw e
             } catch (e: Exception) {
                 val formatted = GeminiRepository.formatHinglishError(e, targetModel)
-                _devStudioAiReply.value = ""
-                _devStudioAiError.value = SecurityAuditor.redactSecrets(
+                val errMsg = SecurityAuditor.redactSecrets(
                     formatted.message ?: "Gemini is not available"
+                )
+                _devStudioAiReply.value = ""
+                _devStudioAiError.value = errMsg
+                devWorkspaceCoordinator.resetBuildPipeline()
+                devWorkspaceCoordinator.appendConversationTurn(
+                    projectId = activeProject.id,
+                    turn = com.example.system.DevStudioConversationTurn(
+                        id = "e_${System.currentTimeMillis()}",
+                        role = "assistant",
+                        text = errMsg,
+                        isError = true
+                    )
                 )
             } finally {
                 _isDevStudioAiBusy.value = false
@@ -3303,15 +3430,41 @@ class TeenaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun applyDevStudioAiCodeToFile(targetFileName: String) {
         val raw = _devStudioAiReply.value
-        val code = com.example.system.DevStudioEngine.extractCodeBlockFromAiReply(raw)
-        if (code.isNullOrBlank()) {
+        val activeProject = devStudioShell.value.activeProject
+        val pathFallback = container.devStudioEngine.state.value.selectedFilePath
+            .ifBlank { targetFileName.trim() }
+            .ifBlank { activeProject.entryFile }
+            .ifBlank { "ai_generated.py" }
+        val parsed = com.example.system.DevStudioBuilderEngine.parseGeneratedFilesFromAiReply(
+            rawReply = raw,
+            project = activeProject,
+            defaultTargetFile = pathFallback
+        )
+        val changes = if (parsed.isNotEmpty()) {
+            parsed
+        } else {
+            val single = com.example.system.DevStudioEngine.extractCodeBlockFromAiReply(raw)
+            if (single.isNullOrBlank()) emptyList()
+            else listOf(com.example.system.DevStudioParsedFileChange(pathFallback, single))
+        }
+        if (changes.isEmpty()) {
             _statusBanner.value = "No generated code to apply yet."
             return
         }
-        val path = container.devStudioEngine.state.value.selectedFilePath.ifBlank {
-            targetFileName.trim().ifBlank { "ai_generated.py" }
+        com.example.system.DevStudioBuilderEngine.applyChangesWithImmutableVersion(
+            workspaceRoot = container.devStudioEngine.workspaceDirectory(),
+            projectId = activeProject.id,
+            promptSummary = _devStudioLastPrompt.value.ifBlank { "Manual apply to $pathFallback" },
+            modelUsed = settings.value.geminiTextModel,
+            changes = changes,
+            devEngine = container.devStudioEngine
+        ).onSuccess { ver ->
+            devWorkspaceCoordinator.refreshVersionsForProject(activeProject.id)
+            devWorkspaceCoordinator.refreshWebPreviewIfNeeded()
+            _statusBanner.value = "Saved v${ver.versionNumber}: ${ver.changedFiles.joinToString(", ")}"
+        }.onFailure { err ->
+            _statusBanner.value = err.localizedMessage ?: "Failed to save file"
         }
-        saveDevStudioFile(path, code)
     }
 
     fun killAllDevStudioProcesses() {
@@ -3329,6 +3482,50 @@ class TeenaViewModel(application: Application) : AndroidViewModel(application) {
         updateSettings { it.copy(routingCostStrategy = next.name) }
         _statusBanner.value = "Prompt Router strategy: ${next.name.replace("_", " ")}"
     }
+
+    fun openDevStudioDestination(dest: DevStudioDestination) = devWorkspaceCoordinator.navigateTo(dest)
+    fun openDevStudioProjectTab(tab: DevStudioProjectTab) = devWorkspaceCoordinator.selectProjectTab(tab)
+    fun openDevStudioSheet(sheet: DevStudioProjectSheet) = devWorkspaceCoordinator.openSheet(sheet)
+    fun openNewDevStudioProjectModal(origin: String = "build") = devWorkspaceCoordinator.openNewProjectModal(origin)
+    fun createDevStudioProject(name: String, type: DevStudioProjectType) =
+        devWorkspaceCoordinator.createProject(name, type)
+    fun openDevStudioProject(projectId: String, tab: DevStudioProjectTab = DevStudioProjectTab.CHAT) =
+        devWorkspaceCoordinator.openProject(projectId, tab)
+    fun openDevStudioGalleryStarter(starter: DevStudioGalleryStarter) =
+        devWorkspaceCoordinator.openGalleryStarter(starter)
+    fun openDevStudioPlayground() = devWorkspaceCoordinator.openPlayground()
+    fun runCurrentDevStudioProject() = devWorkspaceCoordinator.runCurrentProject()
+    fun updateDevStudioProjectSearch(query: String) = devWorkspaceCoordinator.updateSearchQuery(query)
+    fun handleDevStudioBack(): Boolean = devWorkspaceCoordinator.navigateBackToHome()
+    fun refreshDevStudioModels() = devWorkspaceCoordinator.refreshModelsFromApi()
+    fun selectDevStudioModel(modelId: String) {
+        saveGeminiTextModel(modelId)
+        devWorkspaceCoordinator.openSheet(DevStudioProjectSheet.NONE)
+    }
+    fun toggleDevStudioAutoPreview() = devWorkspaceCoordinator.toggleAutoPreviewOnBuild()
+    fun updateDevStudioPlaygroundSystemPrompt(prompt: String) =
+        devWorkspaceCoordinator.updatePlaygroundSystemPrompt(prompt)
+    fun clearDevStudioConversation() = devWorkspaceCoordinator.clearActiveConversation()
+    fun restoreDevStudioVersion(versionId: String) = devWorkspaceCoordinator.restoreVersion(versionId)
+    fun saveDevStudioManualCheckpoint(note: String = "Manual checkpoint") =
+        devWorkspaceCoordinator.saveManualCheckpoint(note)
+    fun exportDevStudioProjectZip() = devWorkspaceCoordinator.exportCurrentProjectZip()
+    fun saveDevStudioZipToUri(uri: Uri) = devWorkspaceCoordinator.saveExportedZipToUri(uri)
+    fun shareDevStudioZip() = devWorkspaceCoordinator.shareExportedProjectZip()
+    fun recordDevStudioWebConsole(level: String, message: String, lineNumber: Int) =
+        devWorkspaceCoordinator.recordWebConsole(level, message, lineNumber)
+    fun clearDevStudioWebConsole() = devWorkspaceCoordinator.clearWebConsole()
+    fun renameDevStudioProject(projectId: String, newName: String) =
+        devWorkspaceCoordinator.renameProject(projectId, newName)
+    fun deleteDevStudioProject(projectId: String) =
+        devWorkspaceCoordinator.deleteProject(projectId)
+    fun attachDevStudioBitmap(bitmap: Bitmap?, label: String) =
+        devWorkspaceCoordinator.attachBitmap(bitmap, label)
+    fun attachDevStudioUri(uri: Uri, sourceLabel: String) =
+        devWorkspaceCoordinator.attachUriDocument(uri, sourceLabel)
+    fun clearDevStudioAttachment() = devWorkspaceCoordinator.clearAttachment()
+    fun setDevStudioPlaygroundTemperature(temperature: Float) =
+        devWorkspaceCoordinator.setPlaygroundTemperature(temperature)
 
     // --- Phase 11D & 11E: Dev Studio Free APK Build + Error Doctor ---
     fun refreshDevApkStatus() = devApkCoordinator.refreshStatus()

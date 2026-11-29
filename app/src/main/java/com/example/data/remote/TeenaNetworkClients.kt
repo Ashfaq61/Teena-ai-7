@@ -203,7 +203,8 @@ class TeenaNetworkClients(
         userPrompt: String,
         recentHistory: List<Pair<String, String>> = emptyList(),
         attachedImage: Bitmap? = null,
-        maxOutputTokens: Int? = null
+        maxOutputTokens: Int? = null,
+        temperature: Float? = null
     ): Result<OpenAiChatResult> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanKey = apiKey.trim()
@@ -213,7 +214,7 @@ class TeenaNetworkClients(
 
             val start = System.currentTimeMillis()
             val url = "${geminiBaseUrl.trimEnd('/')}/v1beta/models/$cleanModel:generateContent"
-            val payload = buildGeminiRestPayload(systemInstruction, recentHistory, userPrompt, attachedImage, maxOutputTokens)
+            val payload = buildGeminiRestPayload(systemInstruction, recentHistory, userPrompt, attachedImage, maxOutputTokens, temperature)
 
             val request = Request.Builder()
                 .url(url)
@@ -245,6 +246,7 @@ class TeenaNetworkClients(
         userPrompt: String,
         recentHistory: List<Pair<String, String>> = emptyList(),
         attachedImage: Bitmap? = null,
+        temperature: Float? = null,
         onDelta: suspend (String) -> Unit
     ): Result<OpenAiChatResult> = withContext(Dispatchers.IO) {
         runCatching {
@@ -255,7 +257,7 @@ class TeenaNetworkClients(
 
             val start = System.currentTimeMillis()
             val url = "${geminiBaseUrl.trimEnd('/')}/v1beta/models/$cleanModel:streamGenerateContent?alt=sse"
-            val payload = buildGeminiRestPayload(systemInstruction, recentHistory, userPrompt, attachedImage, null)
+            val payload = buildGeminiRestPayload(systemInstruction, recentHistory, userPrompt, attachedImage, null, temperature)
 
             val request = Request.Builder()
                 .url(url)
@@ -320,7 +322,8 @@ class TeenaNetworkClients(
         recentHistory: List<Pair<String, String>>,
         userPrompt: String,
         attachedImage: Bitmap?,
-        maxOutputTokens: Int?
+        maxOutputTokens: Int?,
+        temperature: Float? = null
     ): JSONObject {
         val contentsArray = JSONArray()
         recentHistory.takeLast(8).forEach { (role, msg) ->
@@ -364,8 +367,13 @@ class TeenaNetworkClients(
                     put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
                 })
             }
-            if (maxOutputTokens != null && maxOutputTokens > 0) {
-                put("generationConfig", JSONObject().put("maxOutputTokens", maxOutputTokens))
+            val hasMaxTokens = maxOutputTokens != null && maxOutputTokens > 0
+            val hasTemp = temperature != null && !temperature.isNaN()
+            if (hasMaxTokens || hasTemp) {
+                put("generationConfig", JSONObject().apply {
+                    if (hasMaxTokens) put("maxOutputTokens", maxOutputTokens)
+                    if (hasTemp) put("temperature", temperature!!.coerceIn(0f, 2f).toDouble())
+                })
             }
             put("contents", contentsArray)
         }

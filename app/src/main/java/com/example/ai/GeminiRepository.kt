@@ -1,5 +1,6 @@
 package com.example.ai
 
+import android.graphics.Bitmap
 import com.example.core.security.EmergencyStopController
 import com.example.core.security.KeystoreSecretVault
 import com.example.core.security.SecurityAuditor
@@ -248,7 +249,9 @@ class GeminiRepository(
         systemInstruction: String = "",
         preferredModel: String? = null,
         recentHistory: List<Pair<String, String>> = emptyList(),
+        attachedImage: Bitmap? = null,
         maxOutputTokens: Int? = null,
+        temperature: Float? = null,
         timeoutMs: Long = 60_000L,
         onDelta: (suspend (String) -> Unit)? = null
     ): Result<OpenAiChatResult> {
@@ -277,6 +280,8 @@ class GeminiRepository(
                             systemInstruction = systemInstruction,
                             userPrompt = userPrompt,
                             recentHistory = recentHistory,
+                            attachedImage = attachedImage,
+                            temperature = temperature,
                             onDelta = onDelta
                         )
                         streamRes.getOrElse { streamErr ->
@@ -292,7 +297,9 @@ class GeminiRepository(
                                 systemInstruction = systemInstruction,
                                 userPrompt = userPrompt,
                                 recentHistory = recentHistory,
-                                maxOutputTokens = maxOutputTokens
+                                attachedImage = attachedImage,
+                                maxOutputTokens = maxOutputTokens,
+                                temperature = temperature
                             ).getOrThrow()
                             onDelta(unary.text)
                             unary
@@ -304,7 +311,9 @@ class GeminiRepository(
                             systemInstruction = systemInstruction,
                             userPrompt = userPrompt,
                             recentHistory = recentHistory,
-                            maxOutputTokens = maxOutputTokens
+                            attachedImage = attachedImage,
+                            maxOutputTokens = maxOutputTokens,
+                            temperature = temperature
                         ).getOrThrow()
                     }
                 }

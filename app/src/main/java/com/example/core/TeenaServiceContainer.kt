@@ -37,6 +37,7 @@ import com.example.system.TeenaSpeechHelper
 
 class TeenaServiceContainer(context: Context) {
     private val appContext = context.applicationContext
+    val applicationContext: Context get() = appContext
 
     val emergencyStopController: EmergencyStopController by lazy { EmergencyStopController() }
     val database: TeenaDatabase by lazy { TeenaDatabase.getInstance(appContext) }
